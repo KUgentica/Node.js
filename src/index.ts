@@ -1,9 +1,7 @@
 import WebSocket, { Server } from "ws";
 import "dotenv/config";
 import { ChatController } from "./services/ChatController";
-import { BbsArticleService } from "./services/BbsArticleService";
 
-const bbsService = new BbsArticleService();
 const chatController = new ChatController(process.env.OPENAI_API_KEY!);
 
 const wss = new Server({ port: 3000 });
