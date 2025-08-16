@@ -1,3 +1,4 @@
+// src/services/YouthPolicyService.ts
 import axios, { AxiosResponse } from "axios";
 
 const BASE_URL = "https://www.youthcenter.go.kr/go/ythip/getPlcy";
@@ -9,16 +10,16 @@ export type Field =
 
 interface YouthPolicyItem {
   plcyId?: string;
-  plcyNm: string;
-  plcyKywdNm: string;
-  plcyExplnCn: string;
-  sprtSclCnt: string;
-  earnMinAmt: string;
-  earnMaxAmt: string;
-  ptcpPrpTrgtCn: string;
-  addAplyQlfcCndCn: string;
-  zipCd: string;
-  aplyYmd: string;
+  plcyNm?: string;
+  plcyKywdNm?: string;
+  plcyExplnCn?: string;
+  sprtSclCnt?: string;
+  earnMinAmt?: string;
+  earnMaxAmt?: string;
+  ptcpPrpTrgtCn?: string;
+  addAplyQlfcCndCn?: string;
+  zipCd?: string;
+  aplyYmd?: string;
   sprtTrgtMinAge?: string;
   sprtTrgtMaxAge?: string;
   sprtTrgtAgeLmtYn?: string; // 연령제한여부(Y/N)
@@ -232,7 +233,7 @@ export class YouthPolicyService {
     if (!apiKey) throw new Error("YOUTH_POLICY_API_KEY 환경 변수가 설정되지 않았습니다.");
 
     const query = {
-      apiKeyNm: apiKey,
+      apiKeyNm: apiKey, // ← 실제 파라미터명이 다르면 여기 수정 필요
       rtnType: "json",
       pageIndex: 1,
       displayCount: DEFAULT_DISPLAY_COUNT,
@@ -248,8 +249,20 @@ export class YouthPolicyService {
     const ageRange = this.formatAgeWithFallback(item);
     const incomeRange = this.formatIncome(item.earnMinAmt, item.earnMaxAmt);
     const supportScale = this.formatSupportScaleWithFallback(item);
-    const regionName =
-      Object.keys(this.regionMap).find((name) => item.zipCd?.startsWith(this.regionMap[name])) || "전국";
+
+    // 지역 판단
+    let regionName = "전국";
+    const zipCode = this.clean(item.zipCd);
+    if (zipCode) {
+      if (zipCode.startsWith("00") || zipCode.length < 2) {
+        regionName = "전국";
+      } else {
+        const regionCode = zipCode.substring(0, 2);
+        const foundRegion = Object.keys(this.regionMap).find((name) => this.regionMap[name] === regionCode);
+        if (foundRegion) regionName = foundRegion;
+      }
+    }
+
     const link = this.buildDetailUrl(item);
     const target = this.clean(`${item.ptcpPrpTrgtCn || ""} ${item.addAplyQlfcCndCn || ""}`) || "정보 없음";
 
@@ -280,32 +293,51 @@ export class YouthPolicyService {
     age?: number;
     gender?: string;
     limit?: number;
+    pageIndex?: number;
   }): Promise<Array<Pick<PolicyCard,
     "id" | "title" | "summary" | "period" | "region" | "cta" | "link" |
     "ageRange" | "incomeRange" | "supportScale">>> {
 
-    const { keyword = "", field, regionHint, age, gender, limit = 3 } = params;
+    const { keyword = "", field, regionHint, age, gender, limit = 3, pageIndex = 1 } = params;
 
     const fieldNorm = this.normalizeField(field);
     const regionCode = regionHint ? this.getRegionCode(regionHint) : this.getRegionCode(keyword);
+
+    const fetchCount = Math.max(limit * 3, 50);
 
     const raw = await this.callApi({
       pageType: 1,
       plcyNm: keyword,
       zipCd: regionCode ? `${regionCode}000` : "",
-      displayCount: limit,
+      displayCount: fetchCount,
+      pageIndex,
     });
     if (!raw.length) return [];
 
-    const filtered = raw.filter((item) => {
+    // 중복 제거 (ID 기준)
+    const uniqueItems = raw.filter((item, index, self) => {
+      const id = this.pickDetailId(item) || item.plcyId;
+      return id && self.findIndex(x => (this.pickDetailId(x) || x.plcyId) === id) === index;
+    });
+
+    // 필터링 (유연)
+    const filtered = uniqueItems.filter((item) => {
       const combined = `${this.clean(item.plcyNm)} ${this.clean(item.plcyKywdNm)} ${this.clean(item.plcyExplnCn)}`.toLowerCase();
       const kwLower = this.clean(keyword).toLowerCase();
       const fieldLower = this.clean(fieldNorm).toLowerCase();
 
-      const kwMatch = kwLower ? combined.includes(kwLower) : true;
-      const fieldMatch = fieldNorm ? combined.includes(fieldLower) : true;
+      const kwMatch = kwLower ? (
+        combined.includes(kwLower) ||
+        this.clean(item.plcyNm).toLowerCase().includes(kwLower) ||
+        this.clean(item.plcyKywdNm).toLowerCase().includes(kwLower)
+      ) : true;
 
-      // 연령 판정(숫자/텍스트 우선)
+      const fieldMatch = fieldNorm ? (
+        combined.includes(fieldLower) ||
+        this.clean(item.plcyNm).toLowerCase().includes(fieldLower) ||
+        this.clean(item.plcyKywdNm).toLowerCase().includes(fieldLower)
+      ) : true;
+
       const d = this.detectAge(item);
       let ageMatch = true;
       if (typeof age === "number") {
@@ -316,7 +348,7 @@ export class YouthPolicyService {
         } else if (d.explicitUnlimited) {
           ageMatch = true;
         } else {
-          ageMatch = true; // 정보 없으면 필터에서 배제하지 않음
+          ageMatch = true;
         }
       }
 
@@ -325,6 +357,25 @@ export class YouthPolicyService {
 
       return kwMatch && fieldMatch && ageMatch && genderMatch && this.isStillValid(item.aplyYmd);
     });
+
+    // 부족하면 관대한 필터링 추가
+    if (filtered.length < limit && filtered.length > 0) {
+      const moreFlexible = uniqueItems.filter((item) => {
+        const kwLower = this.clean(keyword).toLowerCase();
+        const titleL = this.clean(item.plcyNm).toLowerCase();
+        const tagsL = this.clean(item.plcyKywdNm).toLowerCase();
+        const hasKw = kwLower ? (titleL.includes(kwLower) || tagsL.includes(kwLower)) : true;
+        return hasKw && this.isStillValid(item.aplyYmd);
+      });
+
+      const additionalItems = moreFlexible.filter(item =>
+        !filtered.some(existing =>
+          (this.pickDetailId(existing) || existing.plcyId) === (this.pickDetailId(item) || item.plcyId)
+        )
+      );
+
+      filtered.push(...additionalItems);
+    }
 
     return filtered.slice(0, limit).map((it) => {
       const card = this.toPolicyCard(it, fieldNorm);
@@ -357,29 +408,70 @@ export class YouthPolicyService {
     return item ? this.toPolicyCard(item) : null;
   }
 
-  /** 문자열 포맷(옵션) */
-  public async fetchPoliciesByKeyword(params: {
-    keyword: string;
+  /** 다양한 검색 결과 (중복 제거 + 페이지 확장) */
+  public async fetchDiversePolicyCards(params: {
+    keyword?: string;
+    field?: string;
+    regionHint?: string;
     age?: number;
     gender?: string;
-    pageIndex?: number;
-    displayCount?: number;
-  }): Promise<string[]> {
-    const { keyword, age, gender, pageIndex = 1, displayCount = DEFAULT_DISPLAY_COUNT } = params;
+    limit?: number;
+    excludeIds?: string[];
+  }): Promise<Array<Pick<PolicyCard,
+    "id" | "title" | "summary" | "period" | "region" | "cta" | "link" |
+    "ageRange" | "incomeRange" | "supportScale">>> {
 
-    const regionCode = this.getRegionCode(keyword);
-    const raw = await this.callApi({
-      pageType: 1,
-      pageIndex,
-      displayCount,
-      plcyNm: keyword,
-      zipCd: regionCode ? `${regionCode}000` : "",
+    const { keyword = "", field, regionHint, age, gender, limit = 3, excludeIds = [] } = params;
+
+    const regionCode = regionHint ? this.getRegionCode(regionHint) : this.getRegionCode(keyword);
+
+    const allResults: YouthPolicyItem[] = [];
+    const maxPages = 10;
+    const pageSize = 100;
+
+    for (let page = 1; page <= maxPages && allResults.length < limit * 8; page++) {
+      try {
+        const zipCd = regionCode ? `${regionCode}000` : "";
+        const pageResults = await this.callApi({
+          pageType: 1,
+          plcyNm: keyword,
+          zipCd,
+          displayCount: pageSize,
+          pageIndex: page,
+        });
+        if (!pageResults.length) break;
+        allResults.push(...pageResults);
+      } catch {
+        break;
+      }
+    }
+
+    if (allResults.length === 0) return [];
+
+    // 중복 제거 + 제외 목록
+    const uniqueItems = allResults.filter((item, index, self) => {
+      const id = this.pickDetailId(item) || item.plcyId;
+      if (!id || excludeIds.includes(id)) return false;
+      return self.findIndex(x => (this.pickDetailId(x) || x.plcyId) === id) === index;
     });
 
-    const filtered = raw.filter((item) => {
+    // 1차 필터
+    let filtered = uniqueItems.filter((item) => {
       const combined = `${this.clean(item.plcyNm)} ${this.clean(item.plcyKywdNm)} ${this.clean(item.plcyExplnCn)}`.toLowerCase();
       const kwLower = this.clean(keyword).toLowerCase();
-      const kwMatch = kwLower ? combined.includes(kwLower) : true;
+      const fieldLower = this.clean(field).toLowerCase();
+
+      const kwMatch = kwLower ? (
+        combined.includes(kwLower) ||
+        this.clean(item.plcyNm).toLowerCase().includes(kwLower) ||
+        this.clean(item.plcyKywdNm).toLowerCase().includes(kwLower)
+      ) : true;
+
+      const fieldMatch = field ? (
+        combined.includes(fieldLower) ||
+        this.clean(item.plcyNm).toLowerCase().includes(fieldLower) ||
+        this.clean(item.plcyKywdNm).toLowerCase().includes(fieldLower)
+      ) : true;
 
       const d = this.detectAge(item);
       let ageMatch = true;
@@ -388,40 +480,68 @@ export class YouthPolicyService {
           const min = d.min || 0;
           const max = d.max || 0;
           ageMatch = age >= min && (max === 0 || age <= max);
-        } else if (d.explicitUnlimited) {
-          ageMatch = true;
-        } else {
-          ageMatch = true;
         }
       }
 
       const genderStr = `${this.clean(item.ptcpPrpTrgtCn)} ${this.clean(item.addAplyQlfcCndCn)}`.toLowerCase();
       const genderMatch = gender ? genderStr.includes(this.clean(gender).toLowerCase()) : true;
 
-      return kwMatch && ageMatch && genderMatch && this.isStillValid(item.aplyYmd);
+      return kwMatch && fieldMatch && ageMatch && genderMatch && this.isStillValid(item.aplyYmd);
     });
 
-    if (!filtered.length) return [`'${keyword}'와 관련된 정책을 찾을 수 없습니다.`];
+    // 2차: 키워드만
+    if (filtered.length < limit) {
+      const keywordOnly = uniqueItems.filter((item) => {
+        const kwLower = this.clean(keyword).toLowerCase();
+        const titleL = this.clean(item.plcyNm).toLowerCase();
+        const tagsL = this.clean(item.plcyKywdNm).toLowerCase();
+        const ok = kwLower ? (titleL.includes(kwLower) || tagsL.includes(kwLower)) : true;
+        return ok && this.isStillValid(item.aplyYmd);
+      });
 
-    return filtered.map((item) => {
-      const regionName =
-        Object.keys(this.regionMap).find((name) => item.zipCd?.startsWith(this.regionMap[name])) || "전국";
-      const link = this.buildDetailUrl(item);
-      const ageRange = this.formatAgeWithFallback(item);
-      const incomeRange = this.formatIncome(item.earnMinAmt, item.earnMaxAmt);
-      const supportScale = this.formatSupportScaleWithFallback(item);
-      return `
-📌 ${this.clean(item.plcyNm)}
-────────────────────────────
-📝 설명: ${this.clean(item.plcyExplnCn)}
-👥 대상: ${this.clean(item.ptcpPrpTrgtCn) || "정보 없음"}
-🎯 연령: ${ageRange}
-📍 지역: ${regionName}
-🗓️ 신청 기간: ${this.clean(item.aplyYmd) || "정보 없음"}
-📦 지원 규모: ${supportScale}
-🔗 ${link}
-────────────────────────────
-`.trim();
+      const additional = keywordOnly.filter(item =>
+        !filtered.some(existing =>
+          (this.pickDetailId(existing) || existing.plcyId) === (this.pickDetailId(item) || item.plcyId)
+        )
+      );
+      filtered.push(...additional);
+    }
+
+    // 3차: 지역/전국
+    if (filtered.length < limit && regionCode) {
+      const regionAndNational = uniqueItems.filter((item) => {
+        const itemRegionCode = this.clean(item.zipCd).substring(0, 2);
+        const regionMatch = itemRegionCode === regionCode || itemRegionCode === "00" || !itemRegionCode;
+        return regionMatch && this.isStillValid(item.aplyYmd);
+      });
+
+      const additional = regionAndNational.filter(item =>
+        !filtered.some(existing =>
+          (this.pickDetailId(existing) || existing.plcyId) === (this.pickDetailId(item) || item.plcyId)
+        )
+      );
+      filtered.push(...additional);
+    }
+
+    const finalResults = filtered.slice(0, limit);
+
+    // 결과 없으면 빈 배열 반환 (컨트롤러가 텍스트로 처리)
+    if (finalResults.length === 0) return [];
+
+    return finalResults.map((it) => {
+      const card = this.toPolicyCard(it, field as Field);
+      return {
+        id: card.id,
+        title: card.title,
+        summary: card.summary,
+        period: card.period,
+        region: card.region,
+        cta: card.cta,
+        link: card.link,
+        ageRange: card.ageRange,
+        incomeRange: card.incomeRange,
+        supportScale: card.supportScale,
+      };
     });
   }
 }
