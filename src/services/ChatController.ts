@@ -1,6 +1,8 @@
 // src/services/ChatController.ts
 import OpenAI from "openai";
+import { MongoClient } from "mongodb";
 import { YouthPolicyService } from "./YouthPolicyService";
+import { YouthCenterService } from "./YouthCenterService";
 
 type SearchContext = {
   keyword?: string;
@@ -9,7 +11,7 @@ type SearchContext = {
   regionCode?: string;  // 두 자리 코드
   age?: number;
   gender?: string;
-  lastFunction?: "youth_policy_cards" | "youth_policy_diverse" | "fallback";
+  lastFunction?: "youth_policy_cards" | "youth_policy_diverse" | "youth_center_cards" | "fallback";
   excludeIds: string[];
 };
 
@@ -31,13 +33,12 @@ const REGION_NAME_TO_CODE: Record<string, string> = {
   "전남": "46", "전라남도": "46",
   "경북": "47", "경상북도": "47",
   "경남": "48", "경상남도": "48",
-  "제주": "50", "제주도": "50"
+  "제주": "50", "제주도": "50",
 };
 
 function resolveRegionCode(input?: string): string | undefined {
   if (!input) return;
   const s = input.replace(/\s+/g, "").toLowerCase();
-
   for (const [name, code] of Object.entries(REGION_NAME_TO_CODE)) {
     const n = name.toLowerCase();
     if (s.includes(n)) return code;
@@ -50,28 +51,116 @@ function resolveRegionCode(input?: string): string | undefined {
 export class ChatController {
   private openai: OpenAI;
   private youthPolicyService: YouthPolicyService;
+  private youthCenterService: YouthCenterService;
+
+  private mongo: MongoClient;
+  private connected = false;
+  private dbName: string;
+
   private searchContext: SearchContext = { excludeIds: [] };
 
-  constructor(apiKey: string) {
+  constructor(
+    apiKey: string,
+    opts: { mongo?: MongoClient; mongoUri?: string; dbName?: string } = {}
+  ) {
     if (!apiKey) throw new Error("OPENAI_API_KEY가 없습니다.");
     this.openai = new OpenAI({ apiKey });
+
+    const mongo =
+      opts.mongo ??
+      new MongoClient(
+        opts.mongoUri ?? process.env.MONGO_URI ?? "mongodb://127.0.0.1:27017"
+      );
+
+    this.mongo = mongo;
+    this.dbName = opts.dbName ?? process.env.MONGO_DB_NAME ?? "app";
+
     this.youthPolicyService = new YouthPolicyService();
+    this.youthCenterService = new YouthCenterService(this.mongo, this.dbName);
+  }
+
+  private async ensureMongoConnected() {
+    if (!this.connected) {
+      await this.mongo.connect();
+      this.connected = true;
+    }
   }
 
   public async send(param: {
     message: string;
     age?: number;
     gender?: string;
+    // 🔥 위치기반 제거: lat/lng 삭제
   }): Promise<string> {
-    console.log("ChatController.send 실행됨:", param.message, param.age, param.gender);
+    await this.ensureMongoConnected();
+    console.log("ChatController.send 실행됨:", {
+      message: param.message,
+      age: param.age,
+      gender: param.gender,
+    });
 
-    // 0) "더 보여줘" 컨텍스트
-    const isMoreReq = /(더\s*보여줘|다른\s*결과|추가|더\s*많이|다시|또|그\s*다음|다른거)/.test(param.message);
-    if (isMoreReq && (this.searchContext.keyword || this.searchContext.regionCode)) {
+    // 0) "더 보여줘" 컨텍스트 (정책/센터 카드 다양화 공통)
+    const isMoreReq = /(더\s*보여줘|다른\s*결과|추가|더\s*많이|다시|또|그\s*다음|다른거)/.test(
+      param.message
+    );
+    if (isMoreReq && (this.searchContext.keyword || this.searchContext.regionCode || this.searchContext.lastFunction === "youth_center_cards")) {
+      // excludeIds 길이 제한
       if (this.searchContext.excludeIds.length > 20) {
         this.searchContext.excludeIds = this.searchContext.excludeIds.slice(-20);
       }
 
+      // ── 센터 “더 보여줘” 처리 ──────────────────────────────
+      if (this.searchContext.lastFunction === "youth_center_cards") {
+        const naturalRegion = this.searchContext.regionHint ?? param.message;
+        const regionCode = this.searchContext.regionCode ?? resolveRegionCode(naturalRegion);
+        const targetBatch = 12; // 여유치로 가져와서 중복 제거 후 3개 슬라이스
+        let pool: any[] = [];
+
+        if (regionCode) {
+          const byCode = await this.youthCenterService.findByRegionCodeRandom(regionCode, targetBatch);
+          pool = pool.concat(byCode);
+          console.log("[Center.more] by code", { regionCode, got: byCode.length });
+        }
+
+        if (pool.length < 3) {
+          const byName = await this.youthCenterService.findByRegionNameLooseRandom(naturalRegion, targetBatch);
+          pool = pool.concat(byName);
+          console.log("[Center.more] by region name", { naturalRegion, got: byName.length });
+        }
+
+        if (pool.length < 3) {
+          const national = await this.youthCenterService.findByRegionNameLooseRandom("전국", targetBatch);
+          pool = pool.concat(national);
+          console.log("[Center.more] fallback national", { got: national.length });
+        }
+
+        // 중복 제거 + exclude 필터
+        const seen = new Set<string>();
+        const excludes = new Set(this.searchContext.excludeIds);
+        const filtered = pool.filter((c) => {
+          const id = c?.id || c?._id?.toString?.() || c?.cntrSn || c?.cntrNm; // 가능한 id 후보
+          if (!id || excludes.has(id) || seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+
+        const items = filtered.slice(0, 3);
+        if (items.length === 0) {
+          return `해당 지역에서 더 보여드릴 센터가 없어요.`;
+        }
+
+        // excludeIds 업데이트
+        items.forEach((c: any) => {
+          const id = c?.id || c?._id?.toString?.() || c?.cntrSn || c?.cntrNm;
+          if (id && !this.searchContext.excludeIds.includes(id)) {
+            this.searchContext.excludeIds.push(id);
+          }
+        });
+
+        return JSON.stringify({ type: "center_cards", items });
+      }
+
+      // ── 정책 “더 보여줘” 기존 로직 ─────────────────────────
       const cards = await this.youthPolicyService.fetchDiversePolicyCards({
         keyword: this.searchContext.keyword,
         field: this.searchContext.field,
@@ -79,12 +168,16 @@ export class ChatController {
         regionHint: this.searchContext.regionHint,
         age: this.searchContext.age ?? param.age,
         gender: this.searchContext.gender ?? param.gender,
-        limit: 5,
+        limit: 3,
         excludeIds: this.searchContext.excludeIds,
       });
 
       if (cards.length > 0) {
-        cards.forEach(c => { if (c.id && !this.searchContext.excludeIds.includes(c.id)) this.searchContext.excludeIds.push(c.id); });
+        cards.forEach((c: any) => {
+          if (c.id && !this.searchContext.excludeIds.includes(c.id)) {
+            this.searchContext.excludeIds.push(c.id);
+          }
+        });
         return JSON.stringify({ type: "policy_cards", items: cards });
       }
       return `조회 가능한 정책을 더 찾지 못했어요.`;
@@ -102,11 +195,13 @@ export class ChatController {
 - 사용자가 "다른 결과/더 보여줘"라고 하면 youth_policy_diverse 사용.
 - 지역과 키워드를 분리: "서울 창업" → keyword:"창업", regionHint:"서울".
 - 항상 지역이 언급되면 regionHint에서 지역명을 뽑아 전달하라.
-- 함수명을 제외하고 불필요한 자연어 답변은 하지 마라.`
+- "서울 청년센터/경기 센터" 등은 youth_center_cards 사용(항상 3개).
+- 함수명을 제외하고 불필요한 자연어 답변은 하지 마라.`,
         },
         { role: "user", content: param.message },
       ],
       functions: [
+        // ===== 정책 관련 =====
         {
           name: "youth_policy_cards",
           description: "정책 카드(요약) 2~3개를 검색한다.",
@@ -119,10 +214,10 @@ export class ChatController {
               age: { type: "number" },
               gender: { type: "string" },
               limit: { type: "number" },
-              pageIndex: { type: "number" }
+              pageIndex: { type: "number" },
             },
-            required: ["keyword"]
-          }
+            required: ["keyword"],
+          },
         },
         {
           name: "youth_policy_detail",
@@ -130,8 +225,8 @@ export class ChatController {
           parameters: {
             type: "object",
             properties: { id: { type: "string" } },
-            required: ["id"]
-          }
+            required: ["id"],
+          },
         },
         {
           name: "youth_policy_diverse",
@@ -145,13 +240,27 @@ export class ChatController {
               age: { type: "number" },
               gender: { type: "string" },
               limit: { type: "number" },
-              excludeIds: { type: "array", items: { type: "string" } }
+              excludeIds: { type: "array", items: { type: "string" } },
             },
-            required: ["keyword"]
-          }
-        }
+            required: ["keyword"],
+          },
+        },
+        // ===== 센터(청년센터) 관련 =====
+        {
+          name: "youth_center_cards",
+          description: "지역(자연어/코드)으로 청년센터를 랜덤으로 조회한다.",
+          parameters: {
+            type: "object",
+            properties: {
+              regionHint: { type: "string" },
+              regionCode: { type: "string" },
+              limit: { type: "number" },
+            },
+          },
+        },
+        // 🔥 위치기반 함수 제거: youth_center_nearby 삭제
       ],
-      function_call: "auto"
+      function_call: "auto",
     });
 
     const choice = completion.choices[0];
@@ -160,10 +269,11 @@ export class ChatController {
     if (fn) {
       const args = JSON.parse(fn.arguments || "{}");
 
-      // A) 카드 미리보기
+      // A) 정책 카드 미리보기
       if (fn.name === "youth_policy_cards") {
         const keyword = args.keyword || this.searchContext.keyword || "";
-        const naturalRegion = args.regionHint ?? this.searchContext.regionHint ?? param.message;
+        const naturalRegion =
+          args.regionHint ?? this.searchContext.regionHint ?? param.message;
         const regionCode = resolveRegionCode(naturalRegion);
 
         this.searchContext = {
@@ -180,8 +290,8 @@ export class ChatController {
         const cards = await this.youthPolicyService.fetchPolicyCardsForUI({
           keyword,
           field: args.field,
-          regionCode,                 // ✅ 코드로 명확 전달
-          regionHint: naturalRegion,  // (호환)
+          regionCode,
+          regionHint: naturalRegion,
           age: this.searchContext.age,
           gender: this.searchContext.gender,
           limit: args.limit ?? 3,
@@ -192,21 +302,26 @@ export class ChatController {
           return `'${keyword}' 관련 정책을 찾지 못했어요. 다른 키워드나 지역으로 다시 검색해볼까요?`;
         }
 
-        cards.forEach(c => { if (c.id && !this.searchContext.excludeIds.includes(c.id)) this.searchContext.excludeIds.push(c.id); });
+        cards.forEach((c: any) => {
+          if (c.id && !this.searchContext.excludeIds.includes(c.id)) {
+            this.searchContext.excludeIds.push(c.id);
+          }
+        });
         return JSON.stringify({ type: "policy_cards", items: cards });
       }
 
-      // B) 상세
+      // B) 정책 상세
       if (fn.name === "youth_policy_detail") {
         const detail = await this.youthPolicyService.fetchPolicyDetail(args.id);
         if (!detail) return "상세 정보를 찾을 수 없습니다.";
         return JSON.stringify({ type: "policy_detail", item: detail });
       }
 
-      // C) 다양한 정책
+      // C) 정책 다양하게 (추가 페이지)
       if (fn.name === "youth_policy_diverse") {
         const keyword = args.keyword || this.searchContext.keyword || "";
-        const naturalRegion = args.regionHint ?? this.searchContext.regionHint ?? param.message;
+        const naturalRegion =
+          args.regionHint ?? this.searchContext.regionHint ?? param.message;
         const regionCode = resolveRegionCode(naturalRegion);
 
         this.searchContext = {
@@ -223,7 +338,7 @@ export class ChatController {
         const cards = await this.youthPolicyService.fetchDiversePolicyCards({
           keyword,
           field: args.field,
-          regionCode,                 // ✅ 외부 API에도 코드 사용
+          regionCode,
           regionHint: naturalRegion,
           age: this.searchContext.age,
           gender: this.searchContext.gender,
@@ -235,12 +350,94 @@ export class ChatController {
           return `더 이상 보여드릴 정책을 찾지 못했어요.`;
         }
 
-        cards.forEach(c => { if (c.id && !this.searchContext.excludeIds.includes(c.id)) this.searchContext.excludeIds.push(c.id); });
+        cards.forEach((c: any) => {
+          if (c.id && !this.searchContext.excludeIds.includes(c.id)) {
+            this.searchContext.excludeIds.push(c.id);
+          }
+        });
         return JSON.stringify({ type: "policy_cards", items: cards });
+      }
+
+      // D) 센터: 지역 랜덤 카드 (항상 3개, 코드→이름 fallback)
+      if (fn.name === "youth_center_cards") {
+        const naturalRegion = args.regionHint ?? param.message;
+        const regionCode = args.regionCode ?? resolveRegionCode(naturalRegion);
+        const limit = 3; // ✅ 항상 3개
+
+        console.log("[ChatController.center_cards] input", {
+          message: param.message,
+          naturalRegion,
+          regionCode,
+          limit,
+        });
+
+        let items: any[] = [];
+
+        if (regionCode) {
+          items = await this.youthCenterService.findByRegionCodeRandom(
+            regionCode,
+            10 // 여유치 가져와서 필터링
+          );
+          console.log("[ChatController.center_cards] by code", {
+            regionCode,
+            found: items.length,
+          });
+        }
+
+        if (!items.length) {
+          items = await this.youthCenterService.findByRegionNameLooseRandom(
+            naturalRegion,
+            10
+          );
+          console.log("[ChatController.center_cards] by region name", {
+            naturalRegion,
+            found: items.length,
+          });
+        }
+
+        if (!items.length) {
+          items = await this.youthCenterService.findByRegionNameLooseRandom(
+            "전국",
+            10
+          );
+          console.log("[ChatController.center_cards] fallback national", {
+            found: items.length,
+          });
+        }
+
+        if (!items.length) return "해당 지역의 청년센터를 찾지 못했어요.";
+
+        // excludeIds 반영 및 3개로 잘라내기
+        const excludes = new Set(this.searchContext.excludeIds);
+        const uniqSeen = new Set<string>();
+        const filtered = items.filter((c) => {
+          const id = c?.id || c?._id?.toString?.() || c?.cntrSn || c?.cntrNm;
+          if (!id || excludes.has(id) || uniqSeen.has(id)) return false;
+          uniqSeen.add(id);
+          return true;
+        }).slice(0, limit);
+
+        // 컨텍스트 업데이트
+        this.searchContext = {
+          ...this.searchContext,
+          regionHint: naturalRegion,
+          regionCode,
+          lastFunction: "youth_center_cards",
+          excludeIds: this.searchContext.excludeIds ?? [],
+        };
+
+        filtered.forEach((c: any) => {
+          const id = c?.id || c?._id?.toString?.() || c?.cntrSn || c?.cntrNm;
+          if (id && !this.searchContext.excludeIds.includes(id)) {
+            this.searchContext.excludeIds.push(id);
+          }
+        });
+
+        return JSON.stringify({ type: "center_cards", items: filtered });
       }
     }
 
-    // 2) 함수콜 없음 → 폴백 시도
+    // 2) 함수콜 없음 → 정책 키워드 폴백
     try {
       const fallbackKeyword = param.message.trim();
       if (fallbackKeyword) {
@@ -268,7 +465,11 @@ export class ChatController {
         });
 
         if (cards.length > 0) {
-          cards.forEach(c => { if (c.id && !this.searchContext.excludeIds.includes(c.id)) this.searchContext.excludeIds.push(c.id); });
+          cards.forEach((c: any) => {
+            if (c.id && !this.searchContext.excludeIds.includes(c.id)) {
+              this.searchContext.excludeIds.push(c.id);
+            }
+          });
           return JSON.stringify({ type: "policy_cards", items: cards });
         }
 
@@ -279,6 +480,6 @@ export class ChatController {
     }
 
     // 3) 마지막 폴백
-    return choice.message?.content ?? "요청을 이해하지 못했어요.";
+    return "요청을 이해하지 못했어요.";
   }
 }
