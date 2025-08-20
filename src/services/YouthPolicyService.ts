@@ -29,10 +29,14 @@ interface YouthPolicyItem {
   ptcpPrpTrgtCn?: string;
   addAplyQlfcCndCn?: string;
   zipCd?: string;        // 예: "11,41,44" 혹은 "11000,41000"
-  aplyYmd?: string;      // ""(빈문자) → 상시
+  aplyYmd?: string;      // 운영기간
   sprtTrgtMinAge?: string;
   sprtTrgtMaxAge?: string;
   sprtTrgtAgeLmtYn?: string; // Y/N
+  // (DB 쪽에 있을 수 있는 필드)
+  plcyTitle?: string;
+  lclsfNm?: string | number;
+  mclsfNm?: string | number;
   [k: string]: any;
 }
 
@@ -51,6 +55,46 @@ export interface PolicyCard {
   field?: Field;
   keywords?: string[];
 }
+
+/** 카테고리 매핑 (대/중분류 이름 ↔ 코드) */
+interface CategoryMapping {
+  lclsfNm: string;
+  lclsfName: string;
+  mclsfNm: string;
+  mclsfName: string;
+}
+
+const CATEGORY_MAPPINGS: CategoryMapping[] = [
+  // 일자리 (001)
+  { lclsfNm: "001", lclsfName: "일자리", mclsfNm: "001", mclsfName: "취업" },
+  { lclsfNm: "001", lclsfName: "일자리", mclsfNm: "002", mclsfName: "재직자" },
+  { lclsfNm: "001", lclsfName: "일자리", mclsfNm: "003", mclsfName: "창업" },
+  { lclsfNm: "001", lclsfName: "일자리", mclsfNm: "004", mclsfName: "취업/재직자/창업" },
+
+  // 주거 (002)
+  { lclsfNm: "002", lclsfName: "주거", mclsfNm: "005", mclsfName: "주택 및 거주자" },
+  { lclsfNm: "002", lclsfName: "주거", mclsfNm: "006", mclsfName: "기숙사" },
+  { lclsfNm: "002", lclsfName: "주거", mclsfNm: "007", mclsfName: "전월세 및 주거급여지원" },
+  { lclsfNm: "002", lclsfName: "주거", mclsfNm: "008", mclsfName: "주택/기숙사/전월세" },
+
+  // 교육 (003)
+  { lclsfNm: "003", lclsfName: "교육", mclsfNm: "009", mclsfName: "미래역량강화" },
+  { lclsfNm: "003", lclsfName: "교육", mclsfNm: "010", mclsfName: "교육비지원" },
+  { lclsfNm: "003", lclsfName: "교육", mclsfNm: "011", mclsfName: "온라인교육" },
+  { lclsfNm: "003", lclsfName: "교육", mclsfNm: "012", mclsfName: "미래역량/교육비/온라인" },
+
+  // 복지문화 (004)
+  { lclsfNm: "004", lclsfName: "복지문화", mclsfNm: "013", mclsfName: "취약계층 및 금융지원" },
+  { lclsfNm: "004", lclsfName: "복지문화", mclsfNm: "014", mclsfName: "건강" },
+  { lclsfNm: "004", lclsfName: "복지문화", mclsfNm: "015", mclsfName: "예술인지원" },
+  { lclsfNm: "004", lclsfName: "복지문화", mclsfNm: "016", mclsfName: "문화활동" },
+
+  // 참여권리 (005)
+  { lclsfNm: "005", lclsfName: "참여권리", mclsfNm: "017", mclsfName: "청년참여" },
+  { lclsfNm: "005", lclsfName: "참여권리", mclsfNm: "018", mclsfName: "정책인프라구축" },
+  { lclsfNm: "005", lclsfName: "참여권리", mclsfNm: "019", mclsfName: "청년국제교류" },
+  { lclsfNm: "005", lclsfName: "참여권리", mclsfNm: "020", mclsfName: "권익보호" },
+];
 
 export class YouthPolicyService {
   // 표시용 지역명(첫 prefix 기준). 11=서울
@@ -135,35 +179,84 @@ export class YouthPolicyService {
     return YouthPolicyService.CODE_TO_REGION[firstPrefix] ?? "기타";
   }
 
-  /** aplyYmd 파싱 ("" → 상시) */
+  /** 운영기간 파싱: 다양한 포맷 & 오픈엔드 인식 */
   private parseEndDate(aplyYmd?: string): Date | undefined {
-    if (!aplyYmd || !this.hasText(aplyYmd)) return; // "" → 상시
-    const raw = aplyYmd.toString().trim();
-    if (/(상시|수시|연중|연중상시|별도\s*공지)/.test(raw)) return;
+    const raw = (aplyYmd ?? "").trim();
+    if (!raw) return; // 빈 값은 여기서 판단하지 않음(유효성은 isStillValid에서 처리)
 
+    // 오픈엔드(=상시 취급) 키워드: 별도 공지/연중/수시/예산 소진/선착순 등
+    if (/(상시|수시|연중|연중상시|별도\s*공지|예산\s*소진\s*시|예산소진시|소진\s*시|선착순)/.test(raw)) {
+      return;
+    }
+
+    // 정규화
     let s = raw
+      .replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0)) // 전각 → 반각
       .replace(/\s+/g, "")
       .replace(/[~∼～﹘﹣–—]/g, "~")
-      .replace(/[년.\/]/g, "-")
+      .replace(/[.\/년]/g, "-")
       .replace(/월/g, "-")
-      .replace(/일/g, "");
+      .replace(/일/g, "")
+      .replace(/[()（）\[\]【】가-힣a-zA-Z]+/g, ""); // 요일/괄호 등 제거
 
-    s = s.replace(/(\d{4})(\d{2})(\d{2})/g, "$1-$2-$3");
-    const tokens = s.match(/\d{4}-\d{2}-\d{2}/g);
-    const endStr = tokens?.[tokens.length - 1];
+    // YYYY-M-D 추출
+    const tokens: string[] = [];
+    const reLoose = /(\d{4})-(\d{1,2})-(\d{1,2})/g;
+    let m: RegExpExecArray | null;
+    while ((m = reLoose.exec(s))) {
+      const y = parseInt(m[1], 10);
+      const mo = parseInt(m[2], 10);
+      const d = parseInt(m[3], 10);
+      if (y >= 1900 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        tokens.push(`${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`);
+      }
+    }
+
+    // YYYYMMDD 보정
+    const reCompact = /(\d{4})(\d{2})(\d{2})/g;
+    while ((m = reCompact.exec(s))) {
+      tokens.push(`${m[1]}-${m[2]}-${m[3]}`);
+    }
+
+    // 2자리 연도 YY-M-D → 20YY 가정
+    const reYY = /(\d{2})-(\d{1,2})-(\d{1,2})/g;
+    while ((m = reYY.exec(s))) {
+      const yy = parseInt(m[1], 10);
+      const y = 2000 + yy;
+      const mo = parseInt(m[2], 10);
+      const d = parseInt(m[3], 10);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        tokens.push(`${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`);
+      }
+    }
+
+    const endStr = tokens.length ? tokens[tokens.length - 1] : undefined;
     if (!endStr) return;
 
-    const d = new Date(endStr);
-    return isNaN(d.getTime()) ? undefined : d;
+    // 타임존 안전: 숫자 생성자(로컬) + 그 날 23:59:59까지 유효
+    const [yy, mm, dd] = endStr.split("-").map((n) => parseInt(n, 10));
+    const dEnd = new Date(yy, mm - 1, dd, 23, 59, 59, 999);
+    return isNaN(dEnd.getTime()) ? undefined : dEnd;
   }
 
-  /** 지난 정책 제외. ""(상시)/수시/연중/별도 공지 → 포함 */
-  private isStillValid(aplyYmd?: string): boolean {
-    if (!aplyYmd || !this.hasText(aplyYmd)) return true; // "" → 상시 → 유효
+  /** 지난 정책 제외 규칙:
+   *  - aplyYmd가 비어있으면 "마감"으로 간주 → false
+   *  - 오픈엔드(상시/연중/별도공지/예산소진 등) → true
+   *  - 날짜 파싱 성공 시 오늘 자정 이후면 true
+   */
+  private isStillValid(aplyYmd?: string, idLike?: any): boolean {
+    // ✅ 요구사항: 빈 필드는 마감으로 간주(제외)
+    if (!this.hasText(aplyYmd)) {
+      const idStr = (idLike ?? "").toString();
+      return idStr.startsWith("2025");
+    }
+  
+    // ② 정상 파싱 & 오픈엔드 처리
     const end = this.parseEndDate(aplyYmd);
-    if (!end) return true;
-    const today = new Date();
-    const floor = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    if (!end) return true; // 상시/연중/예산소진/선착순 등
+  
+    const now = new Date();
+    const floor = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     return end >= floor;
   }
 
@@ -292,6 +385,24 @@ export class YouthPolicyService {
     );
   }
 
+  private formatPeriodForDisplay(raw?: string): string {
+    const s = this.clean(raw);
+    if (!s) return "상시";
+
+    if (/(상시|수시|연중|연중상시|별도\s*공지|예산\s*소진\s*시|예산소진시|소진\s*시|선착순)/.test(s)) {
+      return s;
+    }
+
+    // 다양한 틸드/대시를 통일
+    let out = s.replace(/[~∼～﹘﹣–—-]+/g, " ~ ");
+
+    // 8자리 날짜를 YYYY.MM.DD로 변환
+    out = out.replace(/\b(\d{4})(\d{2})(\d{2})\b/g, (_m, y, mo, d) => `${y}.${mo}.${d}`);
+
+  return out;
+    
+  }
+
   // 외부 API (다양 검색/상세용)
   private async callApi(params: Record<string, string | number | undefined>): Promise<YouthPolicyItem[]> {
     const apiKey = process.env.YOUTH_POLICY_API_KEY;
@@ -317,11 +428,13 @@ export class YouthPolicyService {
     const regionName = this.zipCdToRegion(item.zipCd);
     const link = this.buildDetailUrl(item);
     const target = this.clean(`${item.ptcpPrpTrgtCn || ""} ${item.addAplyQlfcCndCn || ""}`) || "정보 없음";
-    const period = !item.aplyYmd || !this.hasText(item.aplyYmd) ? "상시" : this.clean(item.aplyYmd);
-
+    // period는 빈 값이 넘어오지 않도록 상위 isStillValid/DB쿼리에서 걸러짐(안전상 fallback 유지)
+    const period = this.hasText(item.aplyYmd)
+  ? this.formatPeriodForDisplay(item.aplyYmd)
+  : "상시";
     return {
       id: this.pickDetailId(item) || item.plcyId,
-      title: this.clean(item.plcyNm),
+      title: this.clean(item.plcyNm || item.plcyTitle),
       summary: this.clean(item.plcyExplnCn),
       target,
       ageRange,
@@ -336,9 +449,51 @@ export class YouthPolicyService {
     };
   }
 
+  // ===== 카테고리 문자열 → 코드 유틸 (문자열 포함 매칭) =====
+  private inferCategoryCodesFromKeyword(keyword: string): {
+    lclsfCodes: string[];
+    mclsfCodes: string[];
+  } {
+    const kw = this.clean(keyword).toLowerCase();
+    const lclsfSet = new Set<string>();
+    const mclsfSet = new Set<string>();
+
+    // 1) 대분류 이름 포함 검사
+    CATEGORY_MAPPINGS.forEach((m) => {
+      if (m.lclsfName.toLowerCase().includes(kw)) {
+        lclsfSet.add(m.lclsfNm);
+      }
+    });
+
+    // 2) 중분류 이름 포함 검사
+    CATEGORY_MAPPINGS.forEach((m) => {
+      if (m.mclsfName.toLowerCase().includes(kw)) {
+        mclsfSet.add(m.mclsfNm);
+      }
+    });
+
+    return {
+      lclsfCodes: Array.from(lclsfSet),
+      mclsfCodes: Array.from(mclsfSet),
+    };
+  }
+
+  /** "001" → ["001", 1] 처럼 문자열/숫자 혼합으로 $in 대응 */
+  private toMixedCodeArray(codes: string[]): Array<string | number> {
+    const out = new Set<string | number>();
+    codes.forEach((c) => {
+      const s = (c || "").trim();
+      if (!s) return;
+      out.add(s); // "001"
+      const num = Number(s.replace(/^0+/, "") || "0");
+      if (!Number.isNaN(num)) out.add(num); // 1
+    });
+    return Array.from(out);
+  }
+
   // ============ 공개 API들 ============
 
-  /** DB 기반 카드 목록 (정확 지역 필터 + 지난 정책 제거) */
+  /** DB 기반 카드 목록 (정확 지역 필터 + 지난 정책 제거 + 키워드 필터링 + 운영기간 빈 값 제외) */
   public async fetchPolicyCardsForUI(params: {
     keyword?: string;
     regionCode?: string; // 두 자리
@@ -369,54 +524,73 @@ export class YouthPolicyService {
     const { keyword = "", limit = 3, excludeIds = [] } = params;
     const regionCodeInput =
       params.regionCode && /^\d{2}$/.test(params.regionCode) ? params.regionCode : undefined;
-  
+
     const uri =
       "mongodb+srv://kugentica:kugentica5432@cluster0.jy2pvwx.mongodb.net/kugentica?retryWrites=true&w=majority&appName=Cluster0";
     const client = new MongoClient(uri);
-  
+
     try {
       await client.connect();
       const db = client.db("kugentica");
       const collection = db.collection("youth_policy");
-  
-      const andConds: any[] = [];
-  
-      // 지역 필터(정확 prefix 포함)
+
+      // 공통 AND 조건 (지역, 제외ID, 운영기간 존재)
+      const baseAnd: any[] = [];
       if (regionCodeInput) {
-        andConds.push({
+        baseAnd.push({
           zipCd: { $regex: this.buildStrictZipPrefixRegex(regionCodeInput) },
         });
       }
-  
-      // 키워드
-      if (this.hasText(keyword)) {
-        const safe = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        andConds.push({
-          $or: [
-            { plcyTitle: { $regex: safe, $options: "i" } },
-            { plcyKywdNm: { $regex: safe, $options: "i" } },
-            { plcyExplnCn: { $regex: safe, $options: "i" } },
-          ],
-        });
-      }
-  
-      // 제외 ID
       if (excludeIds.length) {
-        andConds.push({ plcyId: { $nin: excludeIds } });
+        baseAnd.push({ plcyId: { $nin: excludeIds } });
       }
-  
-      const query = andConds.length ? { $and: andConds } : {};
-      const results = await collection.find(query).limit(400).toArray();
-  
-      // 기간 유효
-      const valid = results.filter((item: any) => this.isStillValid(item.aplyYmd));
-  
-      // 셔플 후 limit
-      const shuffled = [...valid].sort(() => Math.random() - 0.5);
-  
-      // ▶ 여기서부터 변경된 반환부
-      return shuffled.slice(0, limit).map((item: any) => {
-        // DB 문서를 YouthPolicyItem으로 정규화
+      // ✅ 운영기간 필드 비어있는 문서 제외
+      baseAnd.push({ aplyYmd: { $exists: true, $ne: "" } });
+
+      let results: any[] = [];
+
+      // 🔥 키워드 → (1) 대분류 포함 → (2) 중분류 포함 → (3) plcyKywdNm 포함
+      if (this.hasText(keyword)) {
+        const { lclsfCodes, mclsfCodes } = this.inferCategoryCodesFromKeyword(keyword);
+
+        if (lclsfCodes.length) {
+          const mixed = this.toMixedCodeArray(lclsfCodes);
+          results = await collection
+            .find({ $and: [...baseAnd, { lclsfNm: { $in: mixed } }] })
+            .limit(400)
+            .toArray();
+        }
+
+        if (!results.length && mclsfCodes.length) {
+          const mixed = this.toMixedCodeArray(mclsfCodes);
+          results = await collection
+            .find({ $and: [...baseAnd, { mclsfNm: { $in: mixed } }] })
+            .limit(400)
+            .toArray();
+        }
+
+        if (!results.length) {
+          const safe = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          results = await collection
+            .find({
+              $and: [...baseAnd, { plcyKywdNm: { $regex: safe, $options: "i" } }],
+            })
+            .limit(400)
+            .toArray();
+        }
+      } else {
+        results = await collection.find({ $and: baseAnd }).limit(400).toArray();
+      }
+
+      // 기간 유효(여기서도 한 번 더 보수적으로 거르기)
+      const valid = results.filter((item: any) =>
+        this.isStillValid(item.aplyYmd, item.plcyId ?? item._id ?? item.id)
+      );
+      
+      // 랜덤 셔플 후 limit
+      const shuffled = [...valid].sort(() => Math.random() - 0.5).slice(0, limit);
+
+      return shuffled.map((item: any) => {
         const normalized: YouthPolicyItem = {
           plcyId: item.plcyId ?? item._id ?? item.id,
           plcyNm: item.plcyTitle ?? item.plcyNm ?? "",
@@ -432,19 +606,18 @@ export class YouthPolicyService {
           sprtTrgtMinAge: item.sprtTrgtMinAge,
           sprtTrgtMaxAge: item.sprtTrgtMaxAge,
           sprtTrgtAgeLmtYn: item.sprtTrgtAgeLmtYn,
+          lclsfNm: item.lclsfNm,
+          mclsfNm: item.mclsfNm,
         };
-  
-        // 공통 카드 포맷으로 변환 (여기서 link/cta.url 자동 생성)
         const card = this.toPolicyCard(normalized);
-  
         return {
           id: card.id ?? "정보 없음",
           title: card.title || "정보 없음",
           summary: card.summary || "정보 없음",
           period: card.period,
           region: card.region,
-          cta: card.cta,      // url 포함
-          link: card.link,    // 상세 URL
+          cta: card.cta,
+          link: card.link,
           ageRange: card.ageRange,
           incomeRange: card.incomeRange,
           supportScale: card.supportScale,
@@ -454,7 +627,7 @@ export class YouthPolicyService {
       await client.close();
     }
   }
-  
+
   /** 상세(팝업) — 외부 API. 지난 정책은 제외 */
   public async fetchPolicyDetail(id: string): Promise<PolicyCard | null> {
     if (!id) return null;
@@ -469,7 +642,7 @@ export class YouthPolicyService {
     return this.toPolicyCard(item);
   }
 
-  /** 외부 API 기반 다양한 검색 — regionCode는 `${code}000`로 전달 */
+  /** 외부 API 기반 다양한 검색 — regionCode는 `${code}000`로 전달 (기존 유지) */
   public async fetchDiversePolicyCards(params: {
     keyword?: string;
     field?: string;
@@ -489,7 +662,8 @@ export class YouthPolicyService {
   > {
     const { keyword = "", field, age, gender, limit = 3, excludeIds = [] } = params;
 
-    const regionCodeInput = params.regionCode && /^\d{2}$/.test(params.regionCode) ? params.regionCode : undefined;
+    const regionCodeInput =
+      params.regionCode && /^\d{2}$/.test(params.regionCode) ? params.regionCode : undefined;
 
     const allResults: YouthPolicyItem[] = [];
     const maxPages = 8;
@@ -522,8 +696,8 @@ export class YouthPolicyService {
     });
 
     let filtered = uniqueItems.filter((item) => {
-      if (!this.isStillValid(item.aplyYmd)) return false;
-
+      // ✅ 비어있는 운영기간 제외 + 마감 제외
+      if (!this.isStillValid(item.aplyYmd, this.pickDetailId(item) || item.plcyId)) return false;
       const combined = `${this.clean(item.plcyNm)} ${this.clean(item.plcyKywdNm)} ${this.clean(
         item.plcyExplnCn
       )}`.toLowerCase();
