@@ -108,11 +108,11 @@ export class ChatController {
     const mongo =
       opts.mongo ??
       new MongoClient(
-        opts.mongoUri ?? process.env.MONGO_URI ?? "mongodb://127.0.0.1:27017"
+        opts.mongoUri ?? process.env.MONGODB_URI ?? "mongodb://127.0.0.1:27017"
       );
 
     this.mongo = mongo;
-    this.dbName = opts.dbName ?? process.env.MONGO_DB_NAME ?? "app";
+    this.dbName = opts.dbName ?? process.env.MONGO_DB_NAME ?? "kugentica";
 
     this.youthPolicyService = new YouthPolicyService();
     this.youthCenterService = new YouthCenterService(this.mongo, this.dbName);
