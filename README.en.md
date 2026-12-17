@@ -1,4 +1,4 @@
-[日本語版 README](./README.ja.md)
+[日本語版 README](./README.md)
 
 Template repository of Agentica's NodeJS WebSocket Server.
 
