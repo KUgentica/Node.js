@@ -1,5 +1,7 @@
 # KUgentica — Node.js AIチャットボットサーバー
 
+> 本READMEは日本語版です。ご確認のほどよろしくお願いいたします。
+
 [English original](./README.en.md)
 
 若者向け政策支援アプリ「청년알리미E」のAI相談・検索サーバーです。FlutterとWebSocketで通信し、自然言語の質問を政策・若者支援センターの検索処理へ振り分け、検索結果を構造化して返します。
