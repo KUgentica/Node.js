@@ -525,8 +525,8 @@ export class YouthPolicyService {
     const regionCodeInput =
       params.regionCode && /^\d{2}$/.test(params.regionCode) ? params.regionCode : undefined;
 
-    const uri =
-      "mongodb+srv://kugentica:kugentica5432@cluster0.jy2pvwx.mongodb.net/kugentica?retryWrites=true&w=majority&appName=Cluster0";
+    const uri = process.env.MONGODB_URI?.trim();
+    if (!uri) throw new Error("MONGODB_URI is required");
     const client = new MongoClient(uri);
 
     try {
