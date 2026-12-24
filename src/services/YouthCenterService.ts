@@ -34,8 +34,6 @@ const PROJECTION = {
 } as const;
 
 /** ===== Atlas 연결 (YouthPolicyService와 동일 패턴) ===== */
-const ATLAS_URI =
-  "mongodb+srv://kugentica:kugentica5432@cluster0.jy2pvwx.mongodb.net/kugentica?retryWrites=true&w=majority&appName=Cluster0";
 const DB_NAME = "kugentica";
 const COLL_NAME = "youth_center";
 
@@ -149,7 +147,9 @@ export class YouthCenterService {
 
   /** 공용: 콜렉션 핸들 얻기 */
   private async getCollection(): Promise<{ client: MongoClient; col: Collection<YouthCenter> }> {
-    const client = new MongoClient(ATLAS_URI);
+    const uri = process.env.MONGODB_URI?.trim();
+    if (!uri) throw new Error("MONGODB_URI is required");
+    const client = new MongoClient(uri);
     await client.connect();
     const col = client.db(DB_NAME).collection<YouthCenter>(COLL_NAME);
     return { client, col };
